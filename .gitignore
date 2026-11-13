@@ -4,9 +4,10 @@ pdf/
 # Caderno local. O que vale nota vai no README e na DAG.
 CONTEXTO.md
 
-# Credenciais. Nunca entram no Git.
+# Credenciais. Nunca entram no Git. O exemplo, sem a chave real, entra.
 .env
 .env.*
+!.env.exemplo
 
 # Parquet gerado na máquina oficial.
 atividade/saida/
