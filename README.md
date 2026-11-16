@@ -27,25 +27,22 @@ Na máquina do Bernardo as três stacks já estão no ar e o `.env` já está pr
 
 Interfaces: Airflow http://localhost:8086 (`admin` / `admin`), Kafbat http://localhost:8085, Alarik http://localhost:3000 (`alarik` / `alarik`, bucket `default`).
 
-A DAG `parquet_para_kafka_g02` está pausada. Não liguem a chave na interface enquanto `parquet_para_kafka_task` ou `kafka_recebeu` ainda levantarem `NotImplementedError`. Já existe `entrada/g02_lote01.parquet`: o sensor acharia o arquivo e a task seguinte quebraria.
+Com as stacks no ar, dentro de `bigdata_airflow`:
 
-## O que falta no código
+```bash
+# confere que a DAG carrega sem Broken DAG
+docker compose exec airflow-scheduler python /opt/airflow/dags/dag_grupo.py
+# gera um Parquet do grupo 02 e envia para entrada/ no Alarik
+docker compose exec airflow-scheduler python /opt/airflow/atividade/gerar_parquet.py --upload --lote 3
+# despause parquet_para_kafka_g02 na interface do Airflow; depois da execução final:
+docker compose exec airflow-scheduler python /opt/airflow/atividade/exportar_amostra.py
+```
 
-Tudo está em `airflow/dags/dag_grupo.py`. O sensor e o `schedule` já estão prontos. Não mudem `bucket_key`, `mode`, `poke_interval`, `timeout`, `soft_fail` nem o `@continuous`.
-
-Augusto completa, nesta ordem:
-
-1. `linhas_do_parquet`: PyArrow em lotes de 500, um dict por vez. Não carregue o arquivo inteiro numa lista.
-2. `serializar`: JSON em bytes. `Decimal` e `datetime` viram texto, sem `float` e sem arredondar. `None` continua `null`. A coluna `assinatura` não se recalcula.
-3. `criar_producer`: `KafkaProducer` em `kafka:9092` (variável `KAFKA`).
-4. `mover_para_processados`: copiar para `processados/` e só então apagar o original.
-5. `parquet_para_kafka_task`: listar os `.parquet` de `entrada/` com `S3Hook`. O sensor não entrega o nome do arquivo. Publicar cada linha no tópico `g02_parquet`, chamar `flush()` e só depois mover. Se uma linha falhar, o arquivo fica em `entrada/`. Devolver o total de mensagens (inteiro). Esse número já segue para o Vitor em `op_kwargs={"esperado": total}`.
-
-Vitor completa `kafka_recebeu`: `True` quando o tópico tem pelo menos `esperado` mensagens, comparando fim e início dos offsets de todas as partições, e fecha o consumer. Depois liga a DAG, confere uma segunda execução sem arquivo novo (o offset no Kafbat não pode crescer), roda `exportar_amostra.py` e não edita o JSON. O vídeo usa um lote novo (`--lote 3`), não o `g02_lote01`.
+A DAG nasce pausada. Ao despausar, qualquer `.parquet` que já esteja em `entrada/` é processado na primeira run.
 
 ## O que a DAG faz
 
-`parquet_para_kafka_g02` vigia o bucket `default` do Alarik. O `S3KeySensor` (`aguarda_parquet`) espera um `.parquet` em `entrada/`. A task `parquet_para_kafka_task` ainda será implementada: ela deve ler o arquivo, publicar cada linha no tópico `g02_parquet` e mover o arquivo para `processados/`. O `PythonSensor` (`confirma_kafka`) ainda será implementado para conferir se as mensagens chegaram. O Kafbat mostra o tópico em http://localhost:8085.
+`parquet_para_kafka_g02` vigia o bucket `default` do Alarik. O `S3KeySensor` (`aguarda_parquet`) espera um `.parquet` em `entrada/`. A task `parquet_para_kafka_task` lista os `.parquet` de `entrada/`, lê cada um com PyArrow em lotes, publica cada linha como JSON no tópico `g02_parquet`, dá `flush()` e só então move o arquivo para `processados/`. Ela devolve o total publicado, que segue por XCom para o `PythonSensor` (`confirma_kafka`), que confere se essas mensagens chegaram ao tópico. O Kafbat mostra o tópico em http://localhost:8085.
 
 ## Decisões e justificativas
 
@@ -54,7 +51,7 @@ Vitor completa `kafka_recebeu`: `True` quando o tópico tem pelo menos `esperado
 - **Leitura com PyArrow:** `pq.ParquetFile(io.BytesIO(conteudo)).iter_batches(batch_size=500)` (constante `TAMANHO_LOTE=500`) e `lote.to_pylist()` com `yield` de um dict por vez. Só um lote de 500 linhas fica na memória; o arquivo nunca vira uma lista gigante. Um Parquet de 1000 linhas é lido em 2 lotes.
 - **Serialização:** `json.dumps(linha, default=str, ensure_ascii=False).encode("utf-8")`. `Decimal` vira texto com a escala original (`"110.51"`, nunca `float`, sem arredondar); `datetime` vira texto (`"2026-11-13 22:11:10"`); `None` continua `null`. É o mesmo formato com que o gerador do professor assina a linha (`HMAC` de `grupo|id_evento|pedido_id|valor|criado_em`), então a `assinatura` chega ao Kafka intacta: a função não a recalcula nem a altera.
 - **Idempotência:** a task publica **todas** as linhas do arquivo, chama `producer.flush()`, confere se algum envio falhou (`add_errback`) e **só então** copia para `processados/` e apaga de `entrada/`. Se um envio falhar, a task levanta erro antes de mover e o arquivo permanece em `entrada/` para a próxima execução tentar de novo. Sem arquivo novo em `entrada/`, a task não publica nada e devolve `0`. Vitor prova com uma segunda execução sem arquivo novo (offset do tópico igual).
-- **PythonSensor:** pendente — Vitor.
+- **PythonSensor:** `confirma_kafka` chama `kafka_recebeu` com `esperado` = total devolvido pela task (XCom). A função abre um `KafkaConsumer`, pega todas as partições de `g02_parquet` (`partitions_for_topic` + `TopicPartition`), soma `end_offsets() - beginning_offsets()` e devolve `True` quando o tópico tem pelo menos `esperado` mensagens. O consumer é fechado num `finally`, mesmo se der erro. `poke_interval=5` e `timeout=120`, os valores do modelo: o `flush()` já garantiu o envio, então a confirmação costuma passar na primeira checagem, e dois minutos sobram para o broker responder. Isso importa porque a task Python termina verde assim que o produtor confirma o envio; o sensor confere, do lado do Kafka, que as mensagens estão de fato no tópico.
 
 ## Evidências
 
