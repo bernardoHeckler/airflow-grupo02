@@ -12,10 +12,12 @@ Vitor: kafka_recebeu.
 A DAG nasce pausada. Não ligar enquanto as funções do Augusto e do Vitor levantarem NotImplementedError:
 já existe um Parquet em entrada/ e o sensor encontraria o arquivo na hora.
 """
+import io
 import json
 import os
 from datetime import datetime, timedelta
 
+import pyarrow.parquet as pq
 from airflow.decorators import dag, task
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor
@@ -29,38 +31,52 @@ PREFIXO_ENTRADA = "entrada/"
 PREFIXO_PROCESSADOS = "processados/"
 TOPICO = f"g{GRUPO}_parquet"                  # tópico do seu grupo (o Kafka cria sozinho no primeiro envio)
 KAFKA = os.environ.get("KAFKA_BOOTSTRAP", "kafka:9092")
+TAMANHO_LOTE = 500                            # linhas por lote lido pelo PyArrow
 
 
 # ---------------------------------------------------------------- funções de apoio
 def criar_producer():
-    """TODO Augusto: devolva um kafka.KafkaProducer apontando para KAFKA.  (pip: kafka-python, já instalado na imagem)"""
-    raise NotImplementedError("TODO: criar_producer")
+    """Devolve um kafka.KafkaProducer apontando para KAFKA (kafka:9092 dentro do contêiner)."""
+    from kafka import KafkaProducer  # só existe dentro do contêiner do Airflow
+
+    # acks="all": o broker confirma a gravação; retries: reenvia em falha transitória.
+    return KafkaProducer(bootstrap_servers=KAFKA, acks="all", retries=5)
 
 
-def linhas_do_parquet(conteudo: bytes, tamanho_lote: int = 500):
-    """TODO Augusto: leia os bytes de um Parquet com PyArrow e devolva (yield) UMA LINHA POR VEZ, como dict.
+def linhas_do_parquet(conteudo: bytes, tamanho_lote: int = TAMANHO_LOTE):
+    """Lê os bytes de um Parquet com PyArrow e devolve (yield) UMA LINHA POR VEZ, como dict.
 
-    Dica: pyarrow.parquet.ParquetFile(io.BytesIO(conteudo)).iter_batches(batch_size=...) e lote.to_pylist().
-    Não carregue o arquivo inteiro em listas gigantes: processe em lotes.
+    Usa iter_batches: só um lote de `tamanho_lote` linhas fica na memória por vez,
+    nunca o arquivo inteiro convertido em lista.
     """
-    raise NotImplementedError("TODO: linhas_do_parquet")
+    arquivo = pq.ParquetFile(io.BytesIO(conteudo))
+    for lote in arquivo.iter_batches(batch_size=tamanho_lote):
+        yield from lote.to_pylist()
 
 
 def serializar(linha: dict) -> bytes:
-    """TODO Augusto: transforme o dict em JSON (bytes UTF-8).
+    """Transforma o dict em JSON (bytes UTF-8).
 
-    Atenção: o Parquet traz Decimal e datetime, que o json padrão NÃO sabe serializar (TypeError).
-    Não altere os valores: o professor confere a assinatura de cada linha na correção.
+    Decimal e datetime viram texto com default=str, exatamente como o gerador do professor assina a linha
+    (str(Decimal) mantém a escala, ex.: "45.90"; str(datetime) é "2026-11-13 19:35:00"). Nada de float,
+    nada de arredondar. None continua null. A coluna `assinatura` segue como veio do Parquet.
     """
-    raise NotImplementedError("TODO: serializar")
+    return json.dumps(linha, default=str, ensure_ascii=False).encode("utf-8")
 
 
 def mover_para_processados(hook: S3Hook, chave: str) -> None:
-    """TODO Augusto: mova  entrada/x.parquet  ->  processados/x.parquet  (copiar e depois apagar a original).
+    """Move entrada/x.parquet -> processados/x.parquet: copia e só depois apaga a original.
 
-    Publicar todas as linhas e dar flush() ANTES desta função. Se a task falhar no meio, o arquivo fica em entrada/.
+    Chamada só depois de publicar todas as linhas e dar flush(). Se a cópia falhar, a original continua em entrada/.
     """
-    raise NotImplementedError("TODO: mover_para_processados")
+    destino = PREFIXO_PROCESSADOS + chave[len(PREFIXO_ENTRADA):]
+    hook.copy_object(
+        source_bucket_key=chave,
+        dest_bucket_key=destino,
+        source_bucket_name=BUCKET,
+        dest_bucket_name=BUCKET,
+    )
+    hook.delete_objects(bucket=BUCKET, keys=[chave])
 
 
 def kafka_recebeu(esperado: int, **_) -> bool:
@@ -98,11 +114,35 @@ def parquet_para_kafka():
 
     @task
     def parquet_para_kafka_task() -> int:
-        """TODO Augusto: listar os .parquet de entrada/, ler, publicar, dar flush, mover. Devolva o total de mensagens.
+        """Lista os .parquet de entrada/, publica cada linha no Kafka, dá flush e só então move o arquivo.
 
-        O sensor não entrega o nome do arquivo. Liste entrada/ com S3Hook(aws_conn_id=CONEXAO_S3).
+        O sensor não entrega o nome do arquivo, por isso a task lista entrada/ com S3Hook.
+        Devolve o total de mensagens publicadas (segue por XCom para o confirma_kafka).
+        Se qualquer envio falhar, levanta erro ANTES de mover: o arquivo fica em entrada/ para a próxima execução.
         """
-        raise NotImplementedError("TODO: parquet_para_kafka_task")
+        hook = S3Hook(aws_conn_id=CONEXAO_S3)
+        chaves = sorted(
+            k for k in (hook.list_keys(bucket_name=BUCKET, prefix=PREFIXO_ENTRADA) or [])
+            if k.endswith(".parquet")
+        )
+        producer = criar_producer()
+        total = 0
+        try:
+            for chave in chaves:
+                conteudo = hook.get_key(chave, bucket_name=BUCKET).get()["Body"].read()
+                falhas = []
+                enviadas = 0
+                for linha in linhas_do_parquet(conteudo):
+                    producer.send(TOPICO, serializar(linha)).add_errback(falhas.append)
+                    enviadas += 1
+                producer.flush()  # send() é assíncrono: sem flush a task terminaria antes das mensagens saírem
+                if falhas:
+                    raise RuntimeError(f"{len(falhas)} mensagem(ns) falharam em {chave}; arquivo mantido em entrada/")
+                mover_para_processados(hook, chave)  # só depois de publicar tudo e dar flush
+                total += enviadas
+        finally:
+            producer.close()
+        return total
 
     total = parquet_para_kafka_task()
 
