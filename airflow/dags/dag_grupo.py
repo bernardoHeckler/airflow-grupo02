@@ -9,8 +9,7 @@ Bernardo: agendamento e S3KeySensor.
 Augusto: criar_producer, linhas_do_parquet, serializar, mover_para_processados, parquet_para_kafka_task.
 Vitor: kafka_recebeu.
 
-A DAG nasce pausada. Não ligar enquanto as funções do Augusto e do Vitor levantarem NotImplementedError:
-já existe um Parquet em entrada/ e o sensor encontraria o arquivo na hora.
+A DAG nasce pausada. Ao despausar, qualquer .parquet que já esteja em entrada/ é processado na primeira run.
 """
 import io
 import json
@@ -80,13 +79,28 @@ def mover_para_processados(hook: S3Hook, chave: str) -> None:
 
 
 def kafka_recebeu(esperado: int, **_) -> bool:
-    """TODO Vitor (PythonSensor): True quando o tópico já tem pelo menos `esperado` mensagens.
+    """PythonSensor: True quando o tópico já tem pelo menos `esperado` mensagens.
 
-    Dica: kafka.KafkaConsumer(bootstrap_servers=KAFKA).  Compare end_offsets() com beginning_offsets()
-    de todas as partições do tópico (consumer.partitions_for_topic(TOPICO), kafka.TopicPartition).
-    Lembre de fechar o consumer.
+    Soma, em todas as partições do tópico, end_offset - beginning_offset (mensagens que existem agora)
+    e compara com o total que a task anterior publicou (chega por XCom). Fecha o consumer em qualquer caso.
     """
-    raise NotImplementedError("TODO: kafka_recebeu")
+    from kafka import KafkaConsumer, TopicPartition  # só existe dentro do contêiner do Airflow
+
+    esperado = int(esperado or 0)
+    consumer = KafkaConsumer(bootstrap_servers=KAFKA)
+    try:
+        particoes = consumer.partitions_for_topic(TOPICO) or set()
+        tps = [TopicPartition(TOPICO, p) for p in sorted(particoes)]
+        if not tps:
+            print(f"Tópico {TOPICO} ainda sem partições; esperado={esperado}")
+            return esperado == 0
+        fim = consumer.end_offsets(tps)
+        inicio = consumer.beginning_offsets(tps)
+        no_topico = sum(fim[tp] - inicio[tp] for tp in tps)
+        print(f"Tópico {TOPICO}: {no_topico} mensagem(ns) em {len(tps)} partição(ões); esperado={esperado}")
+        return no_topico >= esperado
+    finally:
+        consumer.close()
 
 
 # ---------------------------------------------------------------- a DAG
