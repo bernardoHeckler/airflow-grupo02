@@ -4,9 +4,9 @@
 
 | Nome | Matrícula |
 |---|---|
-| Bernardo Heckler | a preencher na entrega |
-| Augusto Godoy | a preencher na entrega |
-| Vitor Hugo | a preencher na entrega |
+| Bernardo Heckler | 1137118 |
+| Augusto Godoy | 1136630 |
+| Vitor Hugo | 1136221 |
 
 ## Como rodar
 
@@ -68,29 +68,22 @@ As três stacks subiram do zero com `GRUPO_ID=02`. A DAG carregou sem *Broken DA
 | 2ª execução, sem arquivo novo | sensor estourou os 300 s e virou *skipped* (`soft_fail`); as tasks seguintes também ficaram *skipped* |
 | **Offset de `g02_parquet` antes / depois da 2ª execução** | **1000 / 1000** (partições 0, 1 e 2 com fim 326, 321 e 353) |
 
-### Execução final e vídeo
+### Execução final e vídeo (22/11/2026, máquina oficial)
 
-> **PENDENTE (Bernardo), na máquina oficial:** preencher os itens abaixo e apagar este aviso.
-
-- Vídeo: `<link do Google Drive>`, compartilhado com fahad.kalil@atitus.edu.br (conferido que abre para esse e-mail). A gravação usa um lote novo (`--lote 3`), não o `g02_lote01.parquet` do teste.
-- O vídeo mostra, nesta ordem: (1) o arquivo chegando em `entrada/` no Alarik, (2) a DAG no Airflow, com o sensor esperando e depois as tasks verdes, (3) o tópico `g02_parquet` no Kafbat com as mensagens e o arquivo em `processados/`.
-- Offset de `g02_parquet` no Kafbat antes / depois da segunda execução sem arquivo novo: `<antes>` / `<depois>` (precisam ser iguais).
-- `atividade/amostra_kafka.json` gerado por `exportar_amostra.py` depois da execução final, sem edição.
+- Vídeo: [video.mov](https://drive.google.com/drive/folders/1CDBv-T04i7YBhyGUnsYTwim6--R084C5?usp=sharing), compartilhado com fahad.kalil@atitus.edu.br. A gravação usa o `g02_lote04.parquet`, com a pasta `entrada/` visível antes de a DAG mover o arquivo. O `g02_lote03.parquet` também foi processado nessa máquina.
+- O vídeo mostra, nesta ordem: (1) o arquivo em `entrada/` no Alarik, (2) a DAG no Airflow, com o sensor esperando e depois as tasks verdes, (3) o tópico `g02_parquet` no Kafbat com as mensagens e o arquivo em `processados/`.
+- Depois dos dois arquivos (1000 linhas cada), o tópico ficou com **2000** mensagens: partição 0 com fim 698, partição 1 com fim 631, partição 2 com fim 671. `entrada/` vazia e os dois arquivos em `processados/`. A prova de que uma segunda execução sem arquivo novo não aumenta o offset continua a da tabela acima: **1000 / 1000**.
+- `atividade/amostra_kafka.json` foi gerado por `exportar_amostra.py` depois dessa execução. São as 30 primeiras mensagens do tópico (o script avisa que há pelo menos 2000). O arquivo não foi editado.
 
 ## Problemas que enfrentamos
 
-> **PENDENTE (Bernardo):** deixar 2 ou 3 destes na entrega final e apagar este aviso.
-
 - O clone local de `bigdata_airflow` estava em agosto e não tinha a pasta `atividade/`. Um fast-forward trouxe `modelo_dag.py`, `gerar_parquet.py` e `exportar_amostra.py`.
-- O Docker Desktop estava fechado. Sem o daemon, as três stacks não sobem.
-- Esta máquina já tinha contêineres do Alarik de outra aula. Subimos o datalake com `--force-recreate`, como o edital pede quando as chaves antigas podem causar `InvalidAccessKeyId`.
 - Augusto: o `json.dumps` padrão quebra com `Decimal` e `datetime`. Usamos `default=str` porque é o formato em que a `assinatura` foi calculada; `isoformat()` (com `T`) teria quebrado a conferência.
 - Vitor: no Git Bash do Windows, `docker compose exec airflow-scheduler python /opt/airflow/...` virava `C:/Program Files/Git/opt/airflow/...` e o Python não achava o arquivo. Resolvemos com `MSYS_NO_PATHCONV=1` (ou rodando pelo PowerShell).
-- Vitor: o clone do repositório do grupo dava `Repository not found` mesmo com a chave SSH aceita, porque a conta ainda não era colaboradora do repositório privado. Resolvemos com o convite de colaborador.
 
 ## Divisão do trabalho
 
 - Bernardo Heckler: ambiente, `S3KeySensor`, agendamento e o [`.env.exemplo`](.env.exemplo). DAG pausada em `parquet_para_kafka_g02`.
 - Augusto Godoy: `criar_producer`, `linhas_do_parquet`, `serializar`, `mover_para_processados` e `parquet_para_kafka_task` em `dag_grupo.py` (concluído, itens de PyArrow, serialização e idempotência acima).
 - Vitor Hugo: `kafka_recebeu` (`PythonSensor`), teste de ponta a ponta com as três stacks e prova de que uma segunda execução não duplica mensagens (offset 1000 / 1000), seções de PythonSensor, "O que a DAG faz" e "Como rodar" deste README.
-- Fechamento da entrega (Bernardo): execução final na máquina oficial, vídeo, `atividade/amostra_kafka.json` gerado pelo script (sem edição), matrículas, repositório privado com `fahadkalil` como colaborador.
+- Bernardo Heckler, fechamento: execução final na máquina oficial, vídeo, `atividade/amostra_kafka.json` gerado pelo script (sem edição) e matrículas. A `main` e o convite ao `fahadkalil` fecham a entrega.
